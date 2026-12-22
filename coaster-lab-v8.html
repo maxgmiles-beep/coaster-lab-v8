@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Coaster Lab: build roller coasters in your room</title>
+<meta name="claude:search" content="A WebXR mixed-reality game for headsets like Meta Quest. You draw roller coaster track in the air in passthrough, add vertical loops, hills and linked portals, then send a toy cart around. Also shows an orbiting preview on a flat screen. Similar to Tilt Brush meets Rollercoaster Tycoon.">
+<style>
+:root{--bg:#111a3a;--panel:#1a2550;--ink:#f3f5ff;--mute:#b9c2ee;--hot:#ff7a2f;--cool:#3ea8ff;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#111a3a;--panel:#1a2550;--ink:#f3f5ff;--mute:#b9c2ee}}
+:root[data-theme="dark"]{--bg:#111a3a;--panel:#1a2550;--ink:#f3f5ff;--mute:#b9c2ee}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:"Avenir Next","Trebuchet MS",Verdana,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#ui{position:fixed;left:16px;bottom:calc(16px + env(safe-area-inset-bottom,0px));max-width:min(420px,calc(100% - 32px));background:var(--panel);border-radius:14px;padding:18px 20px;box-shadow:0 6px 28px rgba(0,0,0,.35)}
+h1{margin:0 0 6px;font-size:26px;letter-spacing:.01em}
+p{margin:0 0 12px;line-height:1.45;color:var(--mute);font-size:15px}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:12px 18px;cursor:pointer;background:var(--hot);color:#1a0d05}
+button.alt{background:transparent;color:var(--ink);box-shadow:inset 0 0 0 2px var(--cool)}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+button:disabled{opacity:.5;cursor:not-allowed}
+#note{margin:12px 0 0;font-size:13px} #ui{max-height:75vh;overflow:auto} select,input{accent-color:var(--hot)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h1>Coaster Lab</h1>
+  <p>Draw a coaster in your room. Add loops, hills, speed pads and brakes; grab points to drag track around.</p>
+  <div class="row">
+    <button id="enter">Enter passthrough</button>
+    <button id="demo" class="alt">Load demo coaster</button>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button id="rideBtn" class="alt">Ride coaster</button>
+    <button id="smoothBtn" class="alt">Smooth track</button>
+    <button id="undoBtn" class="alt">Undo</button>
+  </div>
+  <label style="display:block;margin-top:12px;color:var(--mute)">Boost speed: <span id="speedVal">5</span></label>
+  <input id="boostSpeed" type="range" min="1" max="12" step="0.5" value="5" style="width:100%">
+  <label style="display:block;margin-top:8px;color:var(--mute)">Tool</label>
+  <select id="toolSelect" style="font:inherit;padding:10px;border-radius:8px;width:100%">
+    <option>Track</option><option>Loop</option><option>Hill</option><option>Portal</option><option>Grab</option><option>Speed Pad</option><option>Brake</option>
+  </select>
+  <label style="display:block;margin-top:8px">Username <input id="user" maxlength="16" style="font:inherit;width:100%"></label>
+  <textarea id="code" rows="3" placeholder="Share code" style="width:100%;margin-top:8px"></textarea>
+  <div class="row"><button id="share" class="alt">Make share code</button><button id="import" class="alt">Load share code</button></div>
+  <p id="note"></p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const T = THREE, V3 = (x,y,z)=>new T.Vector3(x,y,z);
+const canvas = document.getElementById('c');
+const renderer = new T.WebGLRenderer({canvas, antialias:true, alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.xr.enabled = true;
+const scene = new T.Scene();
+const camera = new T.PerspectiveCamera(60, 1, 0.02, 50);
+const world = new T.Group(); scene.add(world);
+const C = V3(0,0,-1.3);                       // centre of the build area, in front of you
+scene.add(new T.HemisphereLight(0xffffff, 0x445577, 1.1));
+const sun = new T.DirectionalLight(0xffffff, .9); sun.position.set(2,4,1); scene.add(sun);
+const grid = new T.GridHelper(6,24,0x5566aa,0x2a3566); grid.position.copy(C); scene.add(grid);
+
+// ---------- materials ----------
+const matRail = new T.MeshStandardMaterial({color:0xffd23f, emissive:0x6b5200, metalness:.4, roughness:.35});
+const matSleep = new T.MeshStandardMaterial({color:0x2b6cff, emissive:0x0a1f55});
+const matSup = new T.MeshStandardMaterial({color:0x8d99d6});
+const TOOLS = ['Track','Loop','Hill','Portal','Grab','Speed Pad','Brake','Corkscrew','Tree','Rock','Land','Chain lift','Tilt track','Drop track'];
+const TOOLCOL = ['#ffd23f','#c58bff','#6df29b','#3ea8ff','#ffffff','#ffb52e','#ff3b3b','#35d6c8','#2fa84f','#aaaaaa','#7bc74d','#c9ced8','#ff8ad8','#8affea'];
+let boostPower = 5, gravityStrength = 6, brakePower = 6, carCount = 3; const ride = {on:false, seg:0, s:0, v:.7, wait:0};
+let tool = 0, gid = 0, cur = 0, msgText = '', msgT = 0;
+const segs = [];
+let grabbed = null;
+const newSeg = ()=>({pts:[]});
+const add = (sg,p,sup=true,extra={})=>sg.pts.push(Object.assign({p,sup,g:gid},extra));
+
+// ---------- cart ----------
+const cart = new T.Group(); cart.visible = false; scene.add(cart);
+const paint = (c,e=0)=>new T.MeshStandardMaterial({color:c, emissive:e, metalness:.5, roughness:.3});
+const red=paint(0xe8173d,0x3a0410), white=paint(0xffffff,0x333333), dark=paint(0x15171f), gold=paint(0xffc933,0x4a3600);
+function makeCar(lead){
+  const g = new T.Group();
+  const part=(geo,m,x,y,z)=>{ const o=new T.Mesh(geo,m); o.position.set(x,y,z); g.add(o); return o; };
+  const box=(w,h,d,m,x,y,z)=>part(new T.BoxGeometry(w,h,d),m,x,y,z);
+  box(.11,.035,.17,red,0,0,0); box(.112,.008,.172,gold,0,-.012,0);
+  [-.06,.06].forEach(x=>{ box(.014,.045,.15,red,x,.022,-.005);
+    [-.06,.06].forEach(z=>part(new T.CylinderGeometry(.022,.022,.016,14),dark,x,-.02,z).rotation.z=Math.PI/2); });
+  box(.09,.065,.018,dark,0,.045,-.055); box(.09,.012,.05,dark,0,.022,-.025);
+  if(lead){ const n=part(new T.ConeGeometry(.075,.09,4),red,0,0,.125); n.rotation.order='XYZ'; n.rotation.set(Math.PI/2,Math.PI/4,0); n.scale.set(1,1,.35);
+    [-.028,.028].forEach(x=>part(new T.SphereGeometry(.01,8,8),white,x,.012,.13)); }
+  return g;
+}
+const trail = []; let dist = 0;
+function launch(){ Object.assign(ride,{on:true,seg:0,s:0,v:.7,wait:0,air:null,hold:null,skip:null}); trail.length=0; dist=0; cart.clear(); for(let i=0;i<carCount;i++){ const c=makeCar(!i); c.visible=false; cart.add(c); } cart.visible=true; }
+function moveCars(p,q){
+  const last = trail[trail.length-1];
+  if(last){ const d=last.p.distanceTo(p); if(d<.5){ if(ride.v<0 && !ride.air){ dist-=d; while(trail.length>1 && trail[trail.length-1].d>=dist) trail.pop(); } else dist+=d; } }
+  trail.push({p:p.clone(),q:q.clone(),d:dist});
+  while(trail.length>2 && trail[1].d < dist-12) trail.shift();
+  cart.children.forEach((c,k)=>{ const want=dist-k*.2; let i=trail.length-1; while(i>0 && trail[i].d>want) i--;
+    c.visible = want>=0; c.position.copy(trail[i].p); c.quaternion.copy(trail[i].q); });
+}
+
+let supports = true, user = '', sure = -1, rollback = true, chainSpeed = 1, stall = 0, size = 1, bank = 1, scenery = [], anchor = null;
+const root=new T.Group(), stage=new T.Group(), deco=new T.Group(); root.matrixAutoUpdate=false; scene.add(root); root.add(stage); stage.add(world,cart,deco);
+function setSize(v){ size=Math.round(v*10)/10; stage.scale.setScalar(size); stage.position.copy(C).multiplyScalar(1-size); }
+const lam=c=>new T.MeshStandardMaterial({color:c,roughness:.9});
+function prop(k){ const g=new T.Group(); const add3=(geo,c,h)=>{ const m=new T.Mesh(geo,lam(c)); m.position.y=h; g.add(m); };
+  if(k===8){ add3(new T.CylinderGeometry(.025,.035,.2,8),0x7a4a25,.1); add3(new T.ConeGeometry(.16,.3,10),0x2fa84f,.32); add3(new T.ConeGeometry(.12,.24,10),0x3cc061,.46); }
+  else if(k===9) add3(new T.DodecahedronGeometry(.11),0x8a8f99,.07);
+  else add3(new T.CylinderGeometry(.55,.55,.012,24),0x5da63c,.006);
+  return g; }
+function drawScenery(){ deco.clear(); scenery.forEach(([k,x,y,z])=>{ const g=prop(k); g.position.set(x,y,z); deco.add(g); }); ctrls.forEach(c=>c.userData.held&&deco.add(c.userData.held.g)); }
+function carry(c,pos){ const h=c.userData.held;
+  if(h){ scenery.push([h.k,pos.x,pos.y,pos.z]); c.userData.held=null; say('Placed'); }
+  else { c.userData.held={k:tool,g:prop(tool)}; c.userData.held.g.position.copy(pos); say('Trigger again to place'); }
+  drawScenery(); }
+const KEY='coasters'; let saves=[], renaming=-1;
+try{ saves=JSON.parse(localStorage.getItem(KEY))||[]; const old=localStorage.getItem('coaster'); if(!saves.length && old) saves=[{name:'Save 1',data:old}]; }catch(e){}
+function store(){ try{ localStorage.setItem(KEY,JSON.stringify(saves)); return true; }catch(e){ say('Could not save'); return false; } }
+const pack=()=>JSON.stringify({segs:segs.map(g=>({stop:g.stop,fromStop:g.fromStop,entry:g.entry,exit:g.exit,closed:g.closed,toStart:g.toStart,pts:g.pts})),scenery,boostPower,brakePower,gravityStrength,carCount,bank,size,gid,stickStep,vol,chainSpeed,rollback,supports,by:user});
+function save(i){ const data=pack();
+  if(i===undefined) saves.push({name:'Save '+(saves.length+1),data}); else saves[i].data=data; if(store()) say('Coaster saved'); }
+function load(i){ try{ const d=JSON.parse(saves[i].data);
+  reset(); segs.length=0; const v=o=>V3(o.x,o.y,o.z);
+  d.segs.forEach(g=>{ g.pts.forEach(q=>{ q.p=v(q.p); if(q.up) q.up=v(q.up); }); if(g.stop){ g.stop.base=v(g.stop.base); g.stop.aim=v(g.stop.aim); } segs.push(g); }); cur=segs.length-1;
+  ({scenery,boostPower,brakePower,gravityStrength,carCount,bank,gid}=d); stickStep=d.stickStep||15; chainSpeed=d.chainSpeed||1; rollback=d.rollback!==false; supports=d.supports!==false; Object.assign(vol,d.vol); setSize(d.size); segs.forEach(build); drawScenery(); say('Loaded '+saves[i].name); }catch(e){ say('Could not load'); } }
+
+// ---------- sound ----------
+let stickStep=15, ac=null, roll, wind, noise, clackAt=0, screamAt=0; const vol={Wheels:6,Screams:5,Wind:5};
+function audio(){ if(ac){ ac.resume(); return; } const AC=window.AudioContext||window.webkitAudioContext; if(!AC) return; ac=new AC();
+  noise=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate); const d=noise.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+  const loop=(type,f)=>{ const src=ac.createBufferSource(), fl=ac.createBiquadFilter(), g=ac.createGain(); src.buffer=noise; src.loop=true; fl.type=type; fl.frequency.value=f; g.gain.value=0; src.connect(fl).connect(g).connect(ac.destination); src.start(); return {g,fl}; };
+  roll=loop('lowpass',220); wind=loop('bandpass',700); }
+function clack(){ const src=ac.createBufferSource(), g=ac.createGain(), t=ac.currentTime; src.buffer=noise; g.gain.setValueAtTime(vol.Wheels*.03,t); g.gain.exponentialRampToValueAtTime(.001,t+.04); src.connect(g).connect(ac.destination); src.start(t,Math.random(),.05); }
+function scream(){ if(!vol.Screams) return; for(let n=0;n<4;n++){ const o=ac.createOscillator(), f=ac.createBiquadFilter(), g=ac.createGain(), t=ac.currentTime+n*.12, base=500+Math.random()*450;
+  o.type='sawtooth'; o.frequency.setValueAtTime(base,t); o.frequency.linearRampToValueAtTime(base*1.6,t+.3); o.frequency.linearRampToValueAtTime(base*1.1,t+1.1);
+  f.type='bandpass'; f.frequency.value=1400; f.Q.value=2; g.gain.setValueAtTime(.001,t); g.gain.linearRampToValueAtTime(vol.Screams*.012,t+.15); g.gain.exponentialRampToValueAtTime(.001,t+1.2);
+  o.connect(f).connect(g).connect(ac.destination); o.start(t); o.stop(t+1.25); } }
+function whoosh(){ if(!ac) return; const o=ac.createOscillator(), g=ac.createGain(), t=ac.currentTime; o.frequency.setValueAtTime(150,t); o.frequency.exponentialRampToValueAtTime(1500,t+.25); o.frequency.exponentialRampToValueAtTime(90,t+.7); g.gain.setValueAtTime(vol.Wind*.02,t); g.gain.exponentialRampToValueAtTime(.001,t+.7); o.connect(g).connect(ac.destination); o.start(t); o.stop(t+.72); }
+function sound(){ if(!ac) return; const moving=ride.on && !(ride.wait>0), v=moving?Math.abs(ride.v):0, t=ac.currentTime;
+  roll.g.gain.setTargetAtTime(ride.air?0:Math.min(1,v/5)*vol.Wheels*.08,t,.1);
+  wind.g.gain.setTargetAtTime(Math.min(1,v*v/30)*vol.Wind*.07,t,.2); wind.fl.frequency.setTargetAtTime(400+v*150,t,.2);
+  if(!moving) return;
+  if(!ride.air && Math.abs(dist-clackAt)>.22){ clackAt=dist; clack(); }
+  if(t>screamAt && v>1.5 && (tt.y<-.45 || tu.y<0 || ride.air)){ screamAt=t+3.5; scream(); } }
+
+// ---------- track building ----------
+function addPortal(g, fr, color){
+  const grp = new T.Group();
+  const ring = new T.Mesh(new T.TorusGeometry(.17,.012,10,40), new T.MeshBasicMaterial({color}));
+  const disc = new T.Mesh(new T.CircleGeometry(.16,32), new T.MeshBasicMaterial({color, transparent:true, opacity:.35, side:T.DoubleSide, depthWrite:false}));
+  const cv=document.createElement('canvas'); cv.width=cv.height=256; const x=cv.getContext('2d'); x.translate(128,128); x.strokeStyle='#fff'; x.lineWidth=7;
+  for(let a=0;a<6;a++){ x.rotate(Math.PI/3); x.beginPath(); for(let r=4;r<124;r+=4) x.lineTo(r*Math.cos(r/28),r*Math.sin(r/28)); x.stroke(); }
+  disc.material.map=new T.CanvasTexture(cv); disc.material.blending=T.AdditiveBlending;
+  const dg=new T.BufferGeometry().setFromPoints(Array.from({length:140},()=>{const a=Math.random()*6.283,r=.15+Math.random()*.09; return V3(r*Math.cos(a),r*Math.sin(a),(Math.random()-.5)*.14);}));
+  const dots=new T.Points(dg,new T.PointsMaterial({color,size:.012,blending:T.AdditiveBlending,transparent:true,depthWrite:false}));
+  const outer=new T.Mesh(new T.TorusGeometry(.215,.005,8,48),new T.MeshBasicMaterial({color:0xffffff}));
+  grp.add(ring, disc, dots, outer);
+  grp.position.copy(fr.p).addScaledVector(fr.u,.06);
+  g.add(grp); grp.lookAt(fr.p.clone().add(fr.t));
+  return {ring, disc, dots};
+}
+function build(sg){
+  if(sg.g){ world.remove(sg.g); sg.g.traverse(o=>o.geometry&&o.geometry.dispose()); }
+  const g = sg.g = new T.Group(); world.add(g);
+  sg.portals = []; sg.curve = null; sg.fr = null;
+  sg.pts.forEach(q=>{
+    if(supports && q.sup && q.p.y > .05){
+      const h = q.p.y - .03, m = new T.Mesh(new T.CylinderGeometry(.006,.008,h,6), matSup);
+      m.position.set(q.p.x, h/2, q.p.z); g.add(m);
+    }
+  });
+  if(sg.pts.length < 2){
+    sg.pts.forEach(q=>{ const m = new T.Mesh(new T.SphereGeometry(.02,10,10), matRail); m.position.copy(q.p); g.add(m); });
+    return;
+  }
+  const curve = new T.CatmullRomCurve3(sg.pts.map(q=>q.p), !!sg.closed, 'centripetal');
+  curve.arcLengthDivisions = 400;
+  const len = curve.getLength(), N = Math.max(8, Math.ceil(len/.03));
+  const fr = [], L = [], R = [];
+  let up = V3(0,1,0);
+  for(let i=0;i<=N;i++){
+    const u = i/N, p = curve.getPointAt(u), t = curve.getTangentAt(u).normalize();
+    up = up.clone().addScaledVector(t, -up.dot(t)).normalize();   // parallel transport keeps loops smooth
+    const n=sg.pts.length, m=sg.closed?n:n-1, x = curve.getUtoTmapping(u)*m, j = Math.min(m-1,Math.floor(x)), next=sg.pts[(j+1)%n], A=sg.pts[j].up, B=next.up;
+    if(A && B){ up = A.clone().lerp(B,x-j); up.addScaledVector(t,-up.dot(t)).normalize(); }
+    const side = new T.Vector3().crossVectors(up,t).normalize();
+    fr.push({p,t,u:up.clone(),s:side,tilt:T.MathUtils.lerp(sg.pts[j].tilt||0,next.tilt||0,x-j)});
+  }
+  if(sg.closed){ const a=fr[N].u, b=fr[0].u, twist=Math.atan2(new T.Vector3().crossVectors(a,b).dot(fr[N].t), a.dot(b));
+    fr.forEach((f,i)=>{ f.u.applyAxisAngle(f.t,twist*i/N); f.s.crossVectors(f.u,f.t).normalize(); }); }
+  const flat = fr.map(f=>({u:f.u.clone(),s:f.s.clone()}));
+  fr.forEach((f,i)=>{ const a=Math.max(0,i-6), b=Math.min(N,i+6), k=fr[b].t.clone().sub(fr[a].t).divideScalar((b-a)*len/N);
+    const lean=T.MathUtils.clamp(k.dot(flat[i].s)*.25*bank,-1.4,1.4);
+    f.u=flat[i].u.clone().addScaledVector(flat[i].s,lean).normalize(); f.u.applyAxisAngle(f.t,f.tilt); f.s=new T.Vector3().crossVectors(f.u,f.t).normalize();
+    L.push(f.p.clone().addScaledVector(f.s,.05)); R.push(f.p.clone().addScaledVector(f.s,-.05)); });
+  sg.curve = curve; sg.len = len; sg.fr = fr;
+  [L,R].forEach(arr=>g.add(new T.Mesh(new T.TubeGeometry(new T.CatmullRomCurve3(arr),N,.006,5,false), matRail)));
+  const cnt = Math.floor(N/4)+1, sl = new T.InstancedMesh(new T.BoxGeometry(.13,.008,.012), matSleep, cnt), m4 = new T.Matrix4();
+  for(let k=0;k<cnt;k++){
+    const f = fr[Math.min(N,k*4)];
+    m4.makeBasis(f.s,f.u,f.t); m4.setPosition(f.p.clone().addScaledVector(f.u,-.01)); sl.setMatrixAt(k,m4);
+  }
+  g.add(sl);
+  // Decorative/functional jump markers and speed pads placed along the track.
+  sg.pts.forEach(q=>{
+    if(q.brake){
+      for(let a=-2;a<=2;a++){ const fin=new T.Mesh(new T.BoxGeometry(.11,.035,.012),new T.MeshStandardMaterial({color:0xff3b3b,emissive:0x660000})); fin.position.copy(q.p).add(V3(a*.03,.01,0)); fin.rotation.y=Math.PI/2; g.add(fin); }
+    }
+    if(q.speed){
+      const pad = new T.Mesh(new T.BoxGeometry(.20,.012,.105), new T.MeshStandardMaterial({color:0xffb52e,emissive:0x9a4b00}));
+      pad.position.copy(q.p).add(V3(0,.018,0)); g.add(pad);
+      for(let a=0;a<3;a++){const ar=new T.Mesh(new T.ConeGeometry(.022,.05,3),new T.MeshBasicMaterial({color:0xffffff}));ar.rotation.z=-Math.PI/2;ar.position.copy(q.p).add(V3((a-1)*.055,.03,0));g.add(ar);}
+    }
+  });
+  sg.pts.forEach((q,i)=>{ const n=sg.pts[i+1]; if(!q.chain || !n || !n.chain) return; const m=new T.Mesh(new T.BoxGeometry(.025,.012,q.p.distanceTo(n.p)),new T.MeshStandardMaterial({color:0x333333,metalness:.8})); m.position.copy(q.p).lerp(n.p,.5); m.lookAt(n.p); g.add(m); });
+  sg.deck=null;
+  if(sg.stop){ const d=sg.deck=new T.Group(), a=sg.stop.aim, side=new T.Vector3().crossVectors(V3(0,1,0),a);
+    for(let i=0;i<2;i++){ const r=new T.Mesh(new T.BoxGeometry(.012,.012,.4),matRail); r.position.copy(a).multiplyScalar(.2).addScaledVector(side,i?.05:-.05); r.lookAt(r.position.clone().add(a)); d.add(r); }
+    for(let i=0;i<6;i++){ const r=new T.Mesh(new T.BoxGeometry(.14,.01,.02),matSup); r.position.copy(a).multiplyScalar(.03+i*.068); r.lookAt(r.position.clone().add(a)); d.add(r); }
+    d.position.copy(sg.stop.base); g.add(d); }
+  if(sg.exit) sg.portals.push(addPortal(g, fr[N], 0x3ea8ff));
+  if(sg.entry) sg.portals.push(addPortal(g, fr[0], 0xff7a2f));
+}
+function reset(){
+  ride.pov=false; scenery=[]; deco.clear();
+  segs.forEach(s=>s.g&&world.remove(s.g)); segs.length = 0; segs.push(newSeg()); cur = 0;
+  ride.on = false; cart.visible = false; gid = 0;
+}
+function loopPts(base,f,R,lat){
+  const up = V3(0,1,0), side = new T.Vector3().crossVectors(up,f).normalize(), out = [], n = 14;
+  for(let i=0;i<=n;i++){
+    const a = i/n*Math.PI*2;
+    out.push(base.clone().addScaledVector(f,R*Math.sin(a)).addScaledVector(up,R*(1-Math.cos(a))).addScaledVector(side,lat*i/n));
+  }
+  out.push(out[out.length-1].clone().addScaledVector(f,.3));      // straight lead-out
+  return out;
+}
+function hillPts(base,f,h){
+  const out = [base.clone()];
+  for(let i=1;i<=6;i++) out.push(base.clone().addScaledVector(f,.22*i).add(V3(0,h*Math.sin(Math.PI*i/6),0)));
+  return out;
+}
+
+// ---------- placing pieces ----------
+function say(m){ msgText = m; msgT = 3; drawHud(); }
+function place(c){
+  if(ride.on && ride.pov) return;
+  const pos = stage.worldToLocal(c.getWorldPosition(new T.Vector3()));
+  if(tool === 4){
+    let best=null, bestD=.45;
+    segs.forEach((s,si)=>s.pts.forEach((q,qi)=>{ const d=q.p.distanceTo(pos); if(d<bestD){best={s,si,qi,q};bestD=d;} }));
+    if(best){ grabbed=best; say('Grip and move to drag the selected point'); } else say('Aim close to a track point to select it');
+    return;
+  }
+  const aim = c.getWorldDirection(new T.Vector3()).negate(); aim.y = 0;
+  if(aim.lengthSq() < .01) aim.set(0,0,-1); aim.normalize();
+  if(pos.y < .06) pos.y = 0;
+  if(c.userData.held || (tool>=8 && tool<=10)){ carry(c,stage.worldToLocal(c.getWorldPosition(new T.Vector3()))); return; }
+  const sg = segs[cur];
+  if(sg.closed || sg.toStart){ say('Circuit done. Undo to open it'); return; }
+  gid++;
+  if(sg.exit && tool !== 3){ say('Place the entry portal first'); return; }
+  if(tool === 0){
+    const last = sg.pts[sg.pts.length-1];
+    if(last && last.p.distanceTo(pos) < .12){ say('Too close to the last point'); return; }
+    add(sg,pos);
+  } else if(tool === 1){ loopPts(pos,aim,.4,.15).forEach(p=>add(sg,p,false)); }
+  else if(tool === 2){ hillPts(pos,aim,.45).forEach((p,i)=>add(sg,p,i===0)); }
+  else if(tool === 3){
+    if(!sg.exit){
+      if(sg.pts.length < 2){ say('Lay some track first'); return; }
+      add(sg,pos,false,{portal:1}); sg.exit = true;
+    } else {
+      const s = newSeg(); s.entry = true; segs.push(s); cur++;
+      add(s,pos.clone(),false); add(s,pos.clone().addScaledVector(aim,.25),false); build(s);
+    }
+  }
+  else if(tool === 5){ add(sg,pos,false,{speed:true}); }
+  else if(tool === 6){ add(sg,pos,false,{brake:true}); }
+  else if(tool === 11){ for(let i=0;i<=5;i++) add(sg,pos.clone().addScaledVector(aim,.2*i).add(V3(0,.11*i,0)),!(i%2),{chain:true}); }
+  else if(tool === 12 || tool === 13){ stopPiece(sg,pos,aim,tool===12?'tilt':'drop'); }
+  else if(tool === 7){ const side=new T.Vector3().crossVectors(V3(0,1,0),aim), R=.2, n=16;
+    for(let i=0;i<=n;i++){ const a=i/n*Math.PI*2, axis=pos.clone().addScaledVector(aim,1.4*i/n).add(V3(0,R,0));
+      const p=axis.clone().addScaledVector(side,R*Math.sin(a)).add(V3(0,-R*Math.cos(a),0)); add(sg,p,false,{up:axis.sub(p).normalize()}); } }
+  build(sg); snap(); drawHud();
+}
+const near=(a,b)=>a.distanceTo(b)<.2;
+function snap(){
+  for(const a of segs) for(const b of segs){
+    if(a===b || a.stop || b.fromStop || a.closed || a.toStart || b.closed || a.exit || b.entry || a.pts.length<2 || b.pts.length<2) continue;
+    const end=a.pts[a.pts.length-1].p, head=near(end,b.pts[0].p), tail=!head && !b.exit && !b.toStart && near(end,b.pts[b.pts.length-1].p);
+    if(!head && !tail) continue;
+    const more=tail ? b.pts.slice().reverse().map(q=>Object.assign(q,{tilt:-(q.tilt||0)})) : b.pts;
+    a.pts=a.pts.concat(more.slice(1)); a.exit=b.exit; a.toStart=b.toStart;
+    world.remove(b.g); segs.splice(segs.indexOf(b),1); cur=segs.indexOf(a); ride.on=false; cart.visible=false; build(a); say('Pieces connected'); return snap();
+  }
+  const sg=segs[cur], first=segs[0];
+  if(sg.closed || sg.toStart || sg.exit || sg.pts.length<4 || first.entry) return;
+  if(!near(sg.pts[sg.pts.length-1].p, first.pts[0].p)) return;
+  if(sg===first){ sg.pts.pop(); sg.closed=true; } else { sg.pts[sg.pts.length-1].p.copy(first.pts[0].p); sg.toStart=true; }
+  build(sg); say('Circuit complete!');
+}
+function stopPiece(sg,pos,aim,type){
+  const depth=type==='drop'?Math.min(.5,pos.y-.05):.35;
+  if(pos.y<.4 || depth<.2){ say('Build it higher up'); return; }
+  if(!sg.pts.length) add(sg,pos.clone().addScaledVector(aim,-.3));
+  add(sg,pos); sg.stop={type,base:pos.clone(),aim:aim.clone(),depth};
+  const n=newSeg(); n.fromStop=true; segs.push(n); cur=segs.length-1;
+  const E=pos.clone().addScaledVector(aim,type==='drop'?.4:.2); E.y-=depth;
+  (type==='drop'?[[0,0],[.3,0]]:[[0,0],[.15,-.1],[.45,-.14]]).forEach(([f,h])=>add(n,E.clone().addScaledVector(aim,f).add(V3(0,h,0)),false));
+  build(sg); build(n);
+}
+function stretch(n,y){ const sg=segs[segs.indexOf(n)-1], st=sg.stop, low=Math.min(...n.pts.map(q=>q.p.y));
+  const d=Math.min(st.depth+low, Math.max(.2, st.base.y-y)), move=st.depth-d; st.depth=d; n.pts.forEach(q=>q.p.y+=move); build(n); }
+function hold(dt){
+  const sg=segs[ride.seg], st=sg.stop, h=ride.hold, tilt=st.type==='tilt'; h.t+=dt;
+  const k=T.MathUtils.smoothstep(h.t,.9,2.4), side=new T.Vector3().crossVectors(V3(0,1,0),st.aim), turn=new T.Quaternion().setFromAxisAngle(side,tilt?k*Math.PI/3:0);
+  sg.deck.quaternion.copy(turn); sg.deck.position.copy(st.base); if(!tilt) sg.deck.position.y-=st.depth*k;
+  const p=st.aim.clone().multiplyScalar(.2*Math.min(1,h.t/.8)+.2*T.MathUtils.clamp((h.t-2.4)/.5,0,1)).applyQuaternion(turn).add(sg.deck.position);
+  const q=turn.clone().multiply(new T.Quaternion().setFromUnitVectors(V3(0,0,1),st.aim));
+  moveCars(p.add(V3(0,.04,0)),q);
+  if(h.t>=2.9){ ride.hold=null; ride.seg++; ride.s=0; ride.v=1; }
+}
+function undo(){
+  if(tool===4 && grabbed){ grabbed=null; say('Point released'); return; }
+  if(tool>=8 && tool<=10){ scenery.pop(); drawScenery(); return; }
+  const sg = segs[cur]; if(!sg.pts.length) return;
+  if(sg.closed || sg.toStart){ sg.closed=sg.toStart=false; build(sg); say('Circuit opened'); return; }
+  const g = sg.pts[sg.pts.length-1].g;
+  while(sg.pts.length && sg.pts[sg.pts.length-1].g === g) sg.pts.pop();
+  if(!sg.pts.some(q=>q.portal)) sg.exit = false;
+  if(!sg.pts.length && cur > 0){ world.remove(sg.g); segs.pop(); cur--; delete segs[cur].stop; build(segs[cur]); }
+  else build(sg);
+  drawHud();
+}
+function nextTool(){ tool = (tool+1)%TOOLS.length; tips.forEach(t=>t.material.color.set(TOOLCOL[tool])); drawHud(); }
+function toggleRide(){
+  if(ride.on){ ride.on = false; cart.visible = false; say('Ride stopped'); return; }
+  if(!segs[0].curve){ say('Build at least two track points'); return; }
+  launch(); say('Riding');
+}
+function demo(){
+  reset(); const V = (x,y,z)=>V3(C.x+x,y,C.z+z), s0 = segs[0]; gid++;
+  [[-1.1,1.25,.4],[-.7,1.1,.4],[-.35,.55,.2],[-.1,.22,0],[.15,.2,0]].forEach(a=>add(s0,V(...a)));
+  loopPts(V(.35,.2,0),V3(1,0,0),.4,.15).forEach(p=>add(s0,p,false));
+  [[1.0,.3,.3],[1.3,.5,.45],[1.5,.7,.5]].forEach(a=>add(s0,V(...a)));
+  add(s0,V(1.65,.85,.5),false,{portal:1}); s0.exit = true; build(s0);
+  const s1 = newSeg(); s1.entry = true; segs.push(s1); cur = 1;
+  add(s1,V(-1,.9,-.7),false); add(s1,V(-.75,.9,-.7),false);
+  hillPts(V(-.55,.9,-.7),V3(1,0,0),.45).forEach(p=>add(s1,p,false));
+  [[1.1,.5,-.55],[1.4,.15,-.4]].forEach(a=>add(s1,V(...a))); build(s1);
+  drawHud(); toggleRide();
+}
+
+// ---------- ride physics ----------
+const tp = new T.Vector3(), tt = new T.Vector3(), tu = new T.Vector3(), m4 = new T.Matrix4();
+function update(dt,t){
+  segs.forEach(s=>s.portals && s.portals.forEach(p=>{ p.disc.material.opacity = .3+.15*Math.sin(t*3); p.ring.rotation.z = t; p.disc.rotation.z=-t*2.5; p.dots.rotation.z=t*1.6; }));
+  if(msgT > 0 && (msgT -= dt) <= 0){ msgText = ''; drawHud(); }
+  if(!ride.on) return;
+  const sg = segs[ride.seg];
+  if(!sg || !sg.fr){ ride.on = false; cart.visible = false; return; }
+  if(ride.wait > 0){ ride.wait -= dt; return; }
+  if(ride.air){ fly(dt); return; }
+  if(ride.hold){ hold(dt); return; }
+  segs.forEach(x=>{ if(x.deck){ x.deck.position.copy(x.stop.base); x.deck.quaternion.set(0,0,0,1); } });
+  const N = sg.fr.length-1, f = Math.min(N-.001, ride.s/sg.len*N), i = Math.floor(f), a = f-i, A = sg.fr[i], B = sg.fr[i+1];
+  tp.lerpVectors(A.p,B.p,a); tt.lerpVectors(A.t,B.t,a).normalize(); tu.lerpVectors(A.u,B.u,a).normalize();
+  const onBoost = sg.pts.some(q=>q.speed && q.p.distanceTo(tp)<.18);
+  const onBrake = sg.pts.some(q=>q.brake && q.p.distanceTo(tp)<.18);
+  ride.v += (-gravityStrength*tt.y - .12*ride.v + (onBoost?boostPower:0))*dt;
+  if(onBrake && ride.v>.25) ride.v = Math.max(.25, ride.v-brakePower*dt);
+  if(sg.pts.some(q=>q.chain && q.p.distanceTo(tp)<.14)) ride.v = Math.max(ride.v, chainSpeed);
+  if(ride.seg===0 && ride.s<.3) ride.v = Math.max(ride.v, .7);
+  if(!rollback) ride.v = Math.max(ride.v, onBrake?.25:.7);
+  ride.v = T.MathUtils.clamp(ride.v, -5.5, onBoost?8:5.5);
+  ride.s += ride.v*dt;
+  stall = Math.abs(ride.v)<.08 ? stall+dt : 0;
+  if(stall>2){ const pov=ride.pov; launch(); ride.pov=pov; stall=0; return; }
+  if(ride.s<0 && sg.closed) ride.s+=sg.len;
+  else if(ride.s<0){ if(sg.entry && ride.seg>0){ ride.seg--; ride.s=segs[ride.seg].len-.001; } else { ride.s=0; ride.v=0; } }
+  const side = new T.Vector3().crossVectors(tu,tt).normalize();
+  m4.makeBasis(side,tu,tt);
+  const q = new T.Quaternion().setFromRotationMatrix(m4);
+  moveCars(tp.clone().addScaledVector(tu,.04), q);
+  if(ride.s >= sg.len && sg.closed) ride.s-=sg.len;
+  else if(ride.s >= sg.len && sg.toStart){ ride.seg=0; ride.s=0; }
+  else if(ride.s >= sg.len){
+    if(sg.stop && segs[ride.seg+1]){ ride.hold={t:0}; ride.s=sg.len; }
+    else if(sg.exit && segs[ride.seg+1]){ ride.seg++; ride.s = 0; whoosh(); }
+    else { const end=sg.fr[N]; ride.air={p:end.p.clone(), vel:end.t.clone().multiplyScalar(ride.v), q, t:0}; ride.skip=sg; }
+  }
+}
+function fly(dt){
+  const a=ride.air; a.t+=dt; a.vel.y-=gravityStrength*dt; a.p.addScaledVector(a.vel,dt);
+  moveCars(a.p.clone().add(V3(0,.04,0)), a.q);
+  for(let k=0;k<segs.length;k++){
+    const sg=segs[k]; if(!sg.fr || (sg===ride.skip && a.t<.4)) continue;
+    const i=sg.fr.findIndex(f=>f.p.distanceTo(a.p)<.18);
+    if(i>=0 && i<sg.fr.length-1){ Object.assign(ride,{seg:k, s:i/(sg.fr.length-1)*sg.len, v:a.vel.dot(sg.fr[i].t), air:null}); say('Caught!'); return; }
+  }
+  if(a.p.y<0 || a.t>3){ launch(); ride.wait=1; }
+}
+
+// ---------- simple menu actions ----------
+function smoothTrack(){
+  const sg=segs[cur]; if(!sg || sg.pts.length<3){say('Add at least 3 points to smooth');return;}
+  const plain=q=>!(q.up||q.portal||q.speed||q.brake||q.chain);
+  sg.pts=sg.pts.filter((q,i,a)=>!i || i===a.length-1 || !plain(q) || q.p.distanceTo(a[i-1].p)>.08);
+  for(let n=0;n<40;n++){ const k=n%2?-.53:.5, old=sg.pts.map(q=>q.p.clone());
+    for(let i=1;i<old.length-1;i++) if(!sg.pts[i].up && !sg.pts[i].portal) sg.pts[i].p.addScaledVector(old[i-1].clone().add(old[i+1]).multiplyScalar(.5).sub(old[i]),k); }
+  build(sg);say('Bumps smoothed');
+}
+document.getElementById('rideBtn').onclick=()=>{ audio(); toggleRide(); };
+document.getElementById('smoothBtn').onclick=smoothTrack;
+document.getElementById('undoBtn').onclick=undo;
+document.getElementById('toolSelect').onchange=e=>{tool=TOOLS.indexOf(e.target.value);tips.forEach(t=>t.material.color.set(TOOLCOL[tool]));drawHud();};
+document.getElementById('boostSpeed').oninput=e=>{boostPower=Number(e.target.value);document.getElementById('speedVal').textContent=boostPower;};
+
+
+// VR menu overlay: Ride / Build / Settings. Trigger by left controller menu button.
+let menuOpen=false,menuTab='Ride';const mc=document.createElement('canvas');mc.width=768;mc.height=640;const mx=mc.getContext('2d'),mt=new T.CanvasTexture(mc);
+const menuObj=new T.Mesh(new T.PlaneGeometry(.34,.28),new T.MeshBasicMaterial({map:mt,transparent:true,depthTest:false}));menuObj.position.set(0,.10,-.22);menuObj.visible=false;const menuActions=[];
+let hover=-1;
+function drawMenu(){
+  mx.fillStyle='#0c122c'; mx.fillRect(0,0,768,640); menuActions.length=0;
+  const text=(t,x,y,al)=>{ mx.fillStyle='white'; mx.font='bold 28px sans-serif'; mx.textAlign=al; mx.textBaseline='middle'; mx.fillText(t,x,y); };
+  const btn=(t,x,y,w,h,fn,on)=>{ mx.fillStyle=on?'#ff7a2f':'#26345f'; mx.fillRect(x,y,w,h); text(t,x+w/2,y+h/2,'center'); menuActions.push({x,y,w,h,fn:()=>{fn();drawMenu();}}); };
+  ['Ride','Build','Scenery','Saves','Settings','Sound'].forEach((t,i)=>btn(t,9+i*126,15,120,70,()=>menuTab=t,t===menuTab));
+  const grid2=list=>list.forEach(([t,fn,on],i)=>btn(t,20+(i%2)*372,105+Math.floor(i/2)*76,356,68,fn,on));
+  const pick=(t,i)=>[t,()=>{tool=i;tips.forEach(m=>m.material.color.set(TOOLCOL[i]));drawHud();},i===tool];
+  if(menuTab==='Ride') grid2([[ride.on?'Stop':'Ride the track',()=>{ const go=!ride.on; toggleRide(); if(go&&ride.on){ride.pov=true;anchor=null;menuOpen=false;menuObj.visible=false;} }],['Send the coaster',()=>{launch();ride.pov=false;}]]);
+  else if(menuTab==='Build') grid2([...TOOLS.slice(0,8).map(pick),...[11,12,13].map(i=>pick(TOOLS[i],i)),['New piece',()=>{ if(segs[cur].pts.length<2||segs[cur].exit){say('Finish this piece first');return;} segs.push(newSeg()); cur++; }],['Smooth',smoothTrack],['Undo',undo]]);
+  else if(menuTab==='Scenery') grid2([...TOOLS.slice(8,11).map((t,i)=>pick(t,i+8)),['Clear scenery',()=>{scenery=[];drawScenery();}]]);
+  else if(menuTab==='Saves'){
+    if(renaming!==-1){ const sv=renaming<0?{get name(){return user},set name(v){setUser(v)}}:saves[renaming]; text('Name: '+sv.name+'_',40,125,'left');
+      [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'].forEach((ch,i)=>btn(ch,24+(i%9)*81,165+Math.floor(i/9)*82,73,72,()=>{ if(sv.name.length<16) sv.name+=ch; }));
+      btn('Space',24,500,230,90,()=>sv.name+=' '); btn('Delete',269,500,230,90,()=>sv.name=sv.name.slice(0,-1));
+      btn('Done',514,500,230,90,()=>{ sv.name=sv.name.trim()||(renaming<0?'Builder':'Save '+(renaming+1)); renaming=-1; store(); }); }
+    else { btn('New save',20,105,728,70,()=>save());
+      const first=Math.max(0,saves.length-5);
+      saves.slice(first).forEach((sv,n)=>{ const i=first+n, y=190+n*88; text(sv.name,30,y+39,'left'); btn('Load',270,y,100,78,()=>load(i)); btn('Save',380,y,100,78,()=>save(i)); btn('Name',490,y,110,78,()=>renaming=i); btn(sure===i?'Sure?':'Delete',610,y,138,78,()=>{ if(sure===i){ saves.splice(i,1); store(); sure=-1; } else sure=i; }); }); }
+  }
+  else {
+    const row=(label,i,val,set,min,max,step=1)=>{ const y=105+i*58; text(label+': '+val,40,y+26,'left'); const go=d=>set(Math.round(Math.min(max,Math.max(min,val+d))*100)/100); btn('-',500,y,110,52,()=>go(-step)); btn('+',630,y,110,52,()=>go(step)); };
+    if(menuTab==='Sound'){ Object.keys(vol).forEach((k,i)=>row(k+' volume',i,vol[k],v=>vol[k]=v,0,10)); } else {
+    row('Booster speed',0,boostPower,v=>boostPower=v,1,12);
+    row('Brake strength',1,brakePower,v=>brakePower=v,1,15);
+    row('Gravity',2,gravityStrength,v=>gravityStrength=v,0,15);
+    row('Cars',3,carCount,v=>{carCount=v; if(ride.on){const pov=ride.pov; launch(); ride.pov=pov;}},1,6);
+    row('Banking',4,bank,v=>{bank=v; segs.forEach(build);},0,3,.25);
+    row('Size',5,size,setSize,.1,5,.1);
+    row('Stick bank degrees',6,stickStep,v=>stickStep=v,5,45,5);
+    row('Chain lift speed',7,chainSpeed,v=>chainSpeed=v,.3,3,.1);
+    btn('Rollback: '+(rollback?'ON':'OFF'),12,569,240,60,()=>rollback=!rollback,rollback); btn('Beams: '+(supports?'ON':'OFF'),264,569,240,60,()=>{supports=!supports; segs.forEach(build);},supports); btn('Change name',516,569,240,60,()=>{menuTab='Saves'; renaming=-2;}); }
+  }
+  const h=menuActions[hover]; if(h){ mx.strokeStyle='#fff'; mx.lineWidth=8; mx.strokeRect(h.x,h.y,h.w,h.h); }
+  mt.needsUpdate=true;
+}
+function point(){
+  if(!menuOpen) return;
+  for(const c of ctrls){
+    const src=c.userData.src, laser=c.userData.laser; if(!src || src.handedness==='left') continue;
+    c.updateMatrixWorld(); const r=new T.Raycaster(); r.ray.origin.setFromMatrixPosition(c.matrixWorld); r.ray.direction.set(0,0,-1).transformDirection(c.matrixWorld);
+    const hit=r.intersectObject(menuObj)[0]; laser.scale.z=hit?hit.distance:1;
+    const i=hit?menuActions.findIndex(a=>{const x=hit.uv.x*768,y=(1-hit.uv.y)*640; return x>=a.x&&x<=a.x+a.w&&y>=a.y&&y<=a.y+a.h;}):-1;
+    if(i!==hover){ hover=i; drawMenu(); }
+  }
+}
+const soft={p:V3(0,0,0),q:new T.Quaternion()}; let frameDt=.014;
+const seatM=new T.Matrix4(), flip=new T.Quaternion().setFromAxisAngle(V3(0,1,0),Math.PI), one=V3(1,1,1);
+function firstPerson(){
+  const lead=cart.children[0];
+  if(!(ride.on && ride.pov && lead)){ if(anchor){ anchor=null; root.matrix.identity(); root.matrixWorldNeedsUpdate=true; setBackdrop(); } return; }
+  const xr=renderer.xr.isPresenting;
+  if(!xr){ camera.position.set(0,1.6,0); camera.rotation.set(0,0,0); }
+  if(!anchor){ soft.p.copy(lead.position); soft.q.copy(lead.quaternion); const cam=xr?renderer.xr.getCamera(camera):camera; cam.updateMatrixWorld(); const e=new T.Euler().setFromRotationMatrix(cam.matrixWorld,'YXZ');
+    anchor=new T.Matrix4().compose(new T.Vector3().setFromMatrixPosition(cam.matrixWorld), new T.Quaternion().setFromAxisAngle(V3(0,1,0),e.y), one); scene.background=new T.Color(0x87c9ff); grid.visible=false; }
+  stage.updateMatrix();
+  if(soft.p.distanceTo(lead.position)>.6){ soft.p.copy(lead.position); soft.q.copy(lead.quaternion); }
+  soft.p.lerp(lead.position, 1-Math.exp(-30*frameDt)); soft.q.slerp(lead.quaternion, 1-Math.exp(-6*frameDt));
+  const eye=V3(0,.1,0).applyQuaternion(soft.q).add(soft.p);
+  seatM.compose(eye, soft.q.clone().multiply(flip), one).premultiply(stage.matrix);
+  const p=new T.Vector3(), q=new T.Quaternion(), k=new T.Vector3(); seatM.decompose(p,q,k);
+  seatM.compose(p,q,k.setScalar(size/9)).invert();
+  root.matrix.multiplyMatrices(anchor,seatM); root.matrixWorldNeedsUpdate=true;
+}
+function menuTap(c){const ray=new T.Raycaster();c.updateMatrixWorld();ray.ray.origin.setFromMatrixPosition(c.matrixWorld);ray.ray.direction.set(0,0,-1).transformDirection(c.matrixWorld);const hit=ray.intersectObject(menuObj)[0];if(!hit||!hit.uv)return;const x=hit.uv.x*768,y=(1-hit.uv.y)*640;const a=menuActions.find(a=>x>=a.x&&x<=a.x+a.w&&y>=a.y&&y<=a.y+a.h);if(a)a.fn();}
+
+// ---------- controllers and wrist panel ----------
+const hud = document.createElement('canvas'); hud.width = 512; hud.height = 320;
+const hctx = hud.getContext('2d'), hudTex = new T.CanvasTexture(hud);
+const hudMesh = new T.Mesh(new T.PlaneGeometry(.16,.1), new T.MeshBasicMaterial({map:hudTex, transparent:true}));
+hudMesh.position.set(0,.06,.04); hudMesh.rotation.x = -1.0;
+function drawHud(){
+  const x = hctx, sg = segs[cur];
+  x.clearRect(0,0,512,320); x.fillStyle = 'rgba(14,19,48,.9)'; x.fillRect(0,0,512,320);
+  x.fillStyle = TOOLCOL[tool]; x.fillRect(0,0,18,320);
+  x.font = 'bold 56px sans-serif'; x.fillText(TOOLS[tool],44,92);
+  const hints = ['Trigger drops a rail point','Trigger drops a loop. Aim along the track.','Trigger drops a hill. Aim along the track.', sg&&sg.exit?'Trigger places the entry portal':'Trigger places the exit portal','Trigger near a point to select; grip to drag it','Trigger drops a speed boost pad','Trigger drops a brake','Trigger drops a corkscrew','Trigger plants a tree','Trigger drops a rock','Trigger lays grass land','Trigger builds a chain lift. Aim uphill.','Trigger adds a tilting stop','Trigger adds a drop. Grab its bottom to stretch.'];
+  x.fillStyle = '#e6eaff'; x.font = '26px sans-serif'; x.fillText(hints[tool],44,142);
+  x.fillStyle = '#b9c2ee'; x.font = '24px sans-serif';
+  x.fillText('A/X next tool',44,200); x.fillText('B/Y start or stop ride',44,232); x.fillText(tool===4?'Grip releases selected point':'Grip undo',44,264);
+  if(msgText){ x.fillStyle = '#ff7a2f'; x.font = 'bold 26px sans-serif'; x.fillText(msgText,44,302); }
+  hudTex.needsUpdate = true;
+}
+const bc=document.createElement('canvas'); bc.width=bc.height=128; const bx=bc.getContext('2d'); bx.fillStyle='#ff7a2f'; bx.fillRect(0,0,128,128); bx.fillStyle='white'; [30,58,86].forEach(y=>bx.fillRect(24,y,80,13));
+const burger=new T.Mesh(new T.PlaneGeometry(.05,.05),new T.MeshBasicMaterial({map:new T.CanvasTexture(bc),side:T.DoubleSide}));
+burger.position.set(.11,.06,.04); burger.rotation.x=-1.0;
+function toggleMenu(){ menuOpen=!menuOpen; menuObj.visible=menuOpen; if(menuOpen) drawMenu(); }
+function burgerTap(c){ if(c.userData.src && c.userData.src.handedness==='left') return false; c.updateMatrixWorld(); burger.updateWorldMatrix(true,false); const r=new T.Raycaster(); r.ray.origin.setFromMatrixPosition(c.matrixWorld); r.ray.direction.set(0,0,-1).transformDirection(c.matrixWorld); if(!r.intersectObject(burger).length) return false; toggleMenu(); return true; }
+const ctrls = [], tips = [];
+for(let i=0;i<2;i++){
+  const c = renderer.xr.getController(i);
+  const tip = new T.Mesh(new T.SphereGeometry(.012,12,12), new T.MeshBasicMaterial({color:TOOLCOL[0]}));
+  tip.position.z = -.03; c.add(tip); tips.push(tip);
+  c.addEventListener('selectstart', ()=>{ audio(); if(burgerTap(c)) return; if(menuOpen)menuTap(c); else place(c); });
+  c.addEventListener('squeezestart', ()=>{ if(c.userData.held){ c.userData.held=null; drawScenery(); return; } if(tool===4 && grabbed){ c.userData.dragging=true; } else undo(); });
+  c.addEventListener('squeezeend', ()=>{ c.userData.dragging=false; if(tool===4 && grabbed){ grabbed=null; say('Point released'); snap(); } });
+  c.addEventListener('connected', e=>{ c.userData.src = e.data; if(e.data.handedness === 'left'){c.add(hudMesh);c.add(menuObj);c.add(burger);} });
+  const laser=new T.Line(new T.BufferGeometry().setFromPoints([V3(0,0,0),V3(0,0,-1)]), new T.LineBasicMaterial({color:0xffffff})); laser.visible=false; c.add(laser); c.userData.laser=laser;
+  scene.add(c); ctrls.push(c);
+}
+function tiltTrack(dir){
+  const sg=grabbed?grabbed.s:segs[cur], q=grabbed?grabbed.q:sg.pts[sg.pts.length-1]; if(!q){ say('Lay some track first'); return; }
+  q.tilt=T.MathUtils.clamp((q.tilt||0)+dir*stickStep*Math.PI/180,-1.57,1.57); build(sg); say('Bank '+Math.round(q.tilt*180/Math.PI)+' degrees');
+}
+function poll(){
+  for(const c of ctrls){
+    if(c.userData.held) c.userData.held.g.position.copy(stage.worldToLocal(c.getWorldPosition(new T.Vector3())));
+    if(c.userData.dragging && grabbed){ if(!(grabbed.s.fromStop && grabbed.qi===0)) grabbed.q.p.copy(stage.worldToLocal(c.getWorldPosition(new T.Vector3()))); if(grabbed.s.fromStop && grabbed.qi===0) stretch(grabbed.s,stage.worldToLocal(c.getWorldPosition(new T.Vector3())).y); else build(grabbed.s); drawHud(); }
+    const s = c.userData.src; if(!s || !s.gamepad) continue;
+    const b = s.gamepad.buttons, pv = c.userData.pv || (c.userData.pv = []);
+    if(s.handedness==='right' && !menuOpen){ const x=s.gamepad.axes[2]||0, d=Math.abs(x)>.7?Math.sign(x):0; if(d && !pv.stick && !(ride.on&&ride.pov)) tiltTrack(d); pv.stick=d; }
+    if(s.handedness==='left'){const mp=!!(b[3]&&b[3].pressed);if(mp&&!pv.menu){toggleMenu();}pv.menu=mp;} [4,5].forEach(k=>{const d=!!(b[k]&&b[k].pressed);if(d&&!pv[k])(k===4?nextTool():toggleRide());pv[k]=d;});
+  }
+}
+
+// ---------- session and loop ----------
+const note = document.getElementById('note'), ui = document.getElementById('ui'), enterBtn = document.getElementById('enter');
+let isAR = false;
+function setBackdrop(){ scene.background = renderer.xr.isPresenting ? (isAR ? null : new T.Color(0x0a0f1c)) : new T.Color(0x111a3a); grid.visible = !(renderer.xr.isPresenting && isAR); }
+renderer.xr.addEventListener('sessionstart', ()=>{ ui.style.display = 'none'; setBackdrop(); });
+renderer.xr.addEventListener('sessionend', ()=>{ ui.style.display = ''; setBackdrop(); });
+async function enter(){
+  audio();
+  try{
+    isAR = await navigator.xr.isSessionSupported('immersive-ar');
+    const session = await navigator.xr.requestSession(isAR ? 'immersive-ar' : 'immersive-vr', {optionalFeatures:['local-floor','bounded-floor']});
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(session);
+    renderer.setClearAlpha(isAR ? 0 : 1); setBackdrop(); drawHud();
+  }catch(err){ note.textContent = 'Could not start: ' + err.message + '. Open this page directly in the headset browser over https.'; }
+}
+if(navigator.xr){ enterBtn.onclick = enter; } else { enterBtn.disabled = true; note.textContent = 'WebXR isn’t available here. Open this page in a Meta Quest or other headset browser. This is a preview.'; }
+document.getElementById('demo').onclick = demo;
+function resize(){ if(renderer.xr.isPresenting) return; renderer.setSize(innerWidth,innerHeight,false); camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize);
+document.getElementById('toolSelect').innerHTML=TOOLS.map(t=>'<option>'+t+'</option>').join(''); const $=id=>document.getElementById(id);
+function setUser(v){ user=v.slice(0,16); $('user').value=user; $('enter').disabled=!navigator.xr||!user.trim(); try{ localStorage.setItem('coasterUser',user); }catch(e){} }
+$('user').oninput=e=>setUser(e.target.value);
+let old=''; try{ old=localStorage.getItem('coasterUser')||''; }catch(e){} setUser(old);
+$('share').onclick=()=>{ $('code').value=pack(); $('code').select(); if(navigator.clipboard) navigator.clipboard.writeText($('code').value).catch(()=>{}); };
+$('import').onclick=()=>{ try{ const data=$('code').value, d=JSON.parse(data); if(!d.segs) throw 0; saves.push({name:'From '+String(d.by||'friend').slice(0,16),data}); store(); load(saves.length-1); }catch(e){ note.textContent='That code did not work. Paste the whole thing.'; } };
+reset(); resize(); setBackdrop(); drawHud(); demo();
+const clock = new T.Clock();
+renderer.setAnimationLoop(()=>{
+  const dt = Math.min(.05, clock.getDelta()), t = clock.elapsedTime;
+  frameDt=dt; update(dt,t); sound(); poll(); point(); ctrls.forEach(c=>c.userData.laser.visible=menuOpen && !!c.userData.src && c.userData.src.handedness!=='left');
+  firstPerson();
+  if(!renderer.xr.isPresenting && !(ride.on&&ride.pov)){
+    const a = t*.15; camera.position.set(C.x+Math.sin(a)*3.4, 1.7, C.z+Math.cos(a)*3.4); camera.lookAt(C.x,.6,C.z);
+  }
+  renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
